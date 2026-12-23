@@ -1047,20 +1047,21 @@ end)
 ---------------------------------------------------------------------
 local syncPotato, potatoShutdown, potatoFpsChanged
 do
-local P = {
-    on = {},
-    emit = setmetatable({}, { __mode = "k" }),
-    lightfx = setmetatable({}, { __mode = "k" }),
-    atmo = setmetatable({}, { __mode = "k" }),
-    busy = false,
-    dirty = false,
-}
-local EMIT = { ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true }
+local P = { on = {}, emit = {}, lightfx = {}, atmo = {}, busy = false, dirty = false }
+
+local EMIT = { ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true,
+    Sparkles = true, Highlight = true }
 local LIGHTFX = {
     PointLight = true, SpotLight = true, SurfaceLight = true,
     BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true,
     DepthOfFieldEffect = true, SunRaysEffect = true,
 }
+
+local function try(label, fn)
+    local ok, err = pcall(fn)
+    if not ok then addLog("Potato " .. label .. " failed: " .. tostring(err):sub(1, 90)) end
+    return ok
+end
 
 local function regFor(inst)
     local c = inst.ClassName
@@ -1069,17 +1070,19 @@ local function regFor(inst)
     return nil
 end
 
+local function forgetOnDestroy(inst, reg)
+    pcall(function() inst.Destroying:Connect(function() reg[inst] = nil end) end)
+end
+
 local function squelch(inst, reg)
     local rec = reg[inst]
     if not rec then
         local ok, en = pcall(function() return inst.Enabled end)
         if not ok then return end
         rec = { en = en }
-        if inst.ClassName == "ParticleEmitter" then
-            local ok2, life = pcall(function() return inst.Lifetime end)
-            if ok2 then rec.life = life end
-        end
+        if inst.ClassName == "ParticleEmitter" then rec.life = inst.Lifetime end
         reg[inst] = rec
+        forgetOnDestroy(inst, reg)
     end
     pcall(function()
         if inst.Enabled then inst.Enabled = false end
@@ -1099,10 +1102,11 @@ end
 
 local function atmoApply(a)
     pcall(function()
-        if not P.atmo[a] then P.atmo[a] = { d = a.Density, h = a.Haze, g = a.Glare } end
-        a.Density = 0
-        a.Haze = 0
-        a.Glare = 0
+        if not P.atmo[a] then
+            P.atmo[a] = { d = a.Density, h = a.Haze, g = a.Glare }
+            forgetOnDestroy(a, P.atmo)
+        end
+        a.Density, a.Haze, a.Glare = 0, 0, 0
     end)
 end
 
@@ -1121,7 +1125,7 @@ local function lightGlobals(on)
         end)
         P.shadows = nil
         for a, rec in pairs(P.atmo) do
-            pcall(function() a.Density = rec.d a.Haze = rec.h a.Glare = rec.g end)
+            pcall(function() a.Density, a.Haze, a.Glare = rec.d, rec.h, rec.g end)
             P.atmo[a] = nil
         end
     end
@@ -1140,37 +1144,29 @@ local function terrainMode(on)
         end
         if sethiddenproperty and gethiddenproperty then
             pcall(function()
-                if P.terrDeco == nil then P.terrDeco = gethiddenproperty(t, "Decoration") end
+                if P.deco == nil then P.deco = gethiddenproperty(t, "Decoration") end
                 sethiddenproperty(t, "Decoration", false)
             end)
         end
+        P.clouds = P.clouds or {}
         for _, c in ipairs(t:GetChildren()) do
             if c:IsA("Clouds") then
                 pcall(function()
-                    P.clouds = P.clouds or {}
                     if P.clouds[c] == nil then P.clouds[c] = c.Enabled end
                     c.Enabled = false
                 end)
             end
         end
     else
-        if P.terr then
-            for prop, v in pairs(P.terr) do pcall(function() t[prop] = v end) end
-            P.terr = nil
-        end
-        if P.terrDeco ~= nil and sethiddenproperty then
-            pcall(function() sethiddenproperty(t, "Decoration", P.terrDeco) end)
-            P.terrDeco = nil
-        end
-        if P.clouds then
-            for c, v in pairs(P.clouds) do pcall(function() c.Enabled = v end) end
-            P.clouds = nil
-        end
+        for prop, v in pairs(P.terr or {}) do pcall(function() t[prop] = v end) end
+        if P.deco ~= nil then pcall(function() sethiddenproperty(t, "Decoration", P.deco) end) end
+        for c, v in pairs(P.clouds or {}) do pcall(function() c.Enabled = v end) end
+        P.terr, P.deco, P.clouds = nil, nil, nil
     end
 end
 
-local function qualityMode(on)
-    pcall(function()
+local function qualityMode(on, quiet)
+    local function apply()
         local r = settings().Rendering
         if on then
             if P.q0 == nil then P.q0 = r.QualityLevel end
@@ -1179,7 +1175,8 @@ local function qualityMode(on)
             r.QualityLevel = P.q0
             P.q0 = nil
         end
-    end)
+    end
+    if quiet then pcall(apply) else try("quality", apply) end
 end
 
 local function fpsMode(on)
@@ -1187,32 +1184,29 @@ local function fpsMode(on)
         if on then addLog("Potato: executor has no setfpscap, FPS cap skipped") end
         return
     end
-    pcall(function()
-        local v = tonumber(cfg.fpsCap) or 20
-        setfpscap(on and v or 60)
-    end)
+    try("FPS cap", function() setfpscap(on and (tonumber(cfg.fpsCap) or 20) or 60) end)
 end
 
 local function no3dMode(on)
-    pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+    try("black screen", function() RunService:Set3dRenderingEnabled(not on) end)
 end
 
 local function stripOne(d)
-    pcall(function()
-        if d:IsA("BasePart") then
-            if d.ClassName ~= "Terrain" then
-                d.Material = Enum.Material.SmoothPlastic
-                d.Reflectance = 0
-                d.CastShadow = false
-                if d:IsA("MeshPart") then d.RenderFidelity = Enum.RenderFidelity.Performance end
-            end
-        elseif d:IsA("Decal") or d:IsA("Texture") then
-            d.Transparency = 1
-        end
-    end)
+    if d:IsA("BasePart") and d.ClassName ~= "Terrain" then
+        pcall(function() d.Material = Enum.Material.SmoothPlastic end)
+        pcall(function() d.Reflectance = 0 end)
+        pcall(function() d.CastShadow = false end)
+        if d:IsA("MeshPart") then pcall(function() d.TextureID = "" end) end
+    elseif d:IsA("SpecialMesh") then
+        pcall(function() d.TextureId = "" end)
+    elseif d:IsA("SurfaceAppearance") then
+        pcall(function() d:Destroy() end)
+    elseif d:IsA("Decal") then
+        pcall(function() d.Transparency = 1 end)
+    end
 end
 
-local function onAdded(d)
+local function handle(d)
     local r = regFor(d)
     if r then
         squelch(d, r)
@@ -1223,34 +1217,27 @@ local function onAdded(d)
     end
 end
 
-local function sweepList(list)
-    for i = 1, #list do
-        local d = list[i]
-        local r = regFor(d)
-        if r then
-            squelch(d, r)
-        elseif P.on.lights and d.ClassName == "Atmosphere" then
-            atmoApply(d)
-        elseif P.on.textures then
-            stripOne(d)
-        end
-        if i % 500 == 0 then task.wait() end
-    end
-end
-
 local function sweep()
-    sweepList(workspace:GetDescendants())
-    sweepList(Lighting:GetDescendants())
+    for _, root in ipairs({ workspace, Lighting }) do
+        for i, d in ipairs(root:GetDescendants()) do
+            handle(d)
+            if i % 500 == 0 then task.wait() end
+        end
+    end
+    local e, l = 0, 0
+    for _ in pairs(P.emit) do e = e + 1 end
+    for _ in pairs(P.lightfx) do l = l + 1 end
+    addLog("Potato: disabled " .. e .. " effects, " .. l .. " lights/post-effects")
 end
 
 local function updateWatch()
     local need = P.on.particles or P.on.lights or P.on.textures
     if need and not P.conns then
         P.conns = {
-            workspace.DescendantAdded:Connect(onAdded),
-            Lighting.DescendantAdded:Connect(onAdded),
+            workspace.DescendantAdded:Connect(handle),
+            Lighting.DescendantAdded:Connect(handle),
         }
-    elseif (not need) and P.conns then
+    elseif not need and P.conns then
         for _, c in ipairs(P.conns) do c:Disconnect() end
         P.conns = nil
     end
@@ -1283,17 +1270,14 @@ function syncPotato()
         local needSweep = false
         for _, f in ipairs(FEATURES) do
             local want = (cfg.potato and cfg[f.key]) and true or false
-            if want and not P.on[f.id] then
-                P.on[f.id] = true
-                pcall(f.on)
-                if f.sweep then needSweep = true end
-            elseif (not want) and P.on[f.id] then
-                P.on[f.id] = false
-                pcall(f.off)
+            if want ~= (P.on[f.id] or false) then
+                P.on[f.id] = want
+                try(f.id, want and f.on or f.off)
+                if want and f.sweep then needSweep = true end
             end
         end
         updateWatch()
-        if needSweep then pcall(sweep) end
+        if needSweep then try("sweep", sweep) end
     until not P.dirty
     P.busy = false
 end
@@ -1312,10 +1296,9 @@ function potatoFpsChanged()
     if P.on.fps then fpsMode(true) end
 end
 
--- the game re-enables things now and then (new biome effects, lights); re-squelch what we know about
 task.spawn(function()
     while alive do
-        task.wait(5)
+        task.wait(1)
         if cfg.potato then
             pcall(function()
                 if P.on.particles then
@@ -1325,14 +1308,13 @@ task.spawn(function()
                     for inst in pairs(P.lightfx) do squelch(inst, P.lightfx) end
                     lightGlobals(true)
                 end
-                if P.on.quality then qualityMode(true) end
+                if P.on.quality then qualityMode(true, true) end
             end)
         end
     end
 end)
 
-end -- potato scope
-
+end
 ---------------------------------------------------------------------
 -- Rolls tracking loop
 ---------------------------------------------------------------------
